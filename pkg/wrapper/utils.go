@@ -22,18 +22,27 @@ func UnmarshalStr(marshalledJsonStr string) string {
 
 func MarshalStr(raw string) string {
 	// e.g. {"field1":"value1","field2":"value2"}
-	helper := map[string]string{
-		"placeholder": raw,
-	}
-	marshalledHelper, _ := json.Marshal(helper)
-	marshalledRaw := gjson.GetBytes(marshalledHelper, "placeholder").Raw
-	if len(marshalledRaw) >= 2 {
-		// e.g. {\"field1\":\"value1\",\"field2\":\"value2\"}
-		return marshalledRaw[1 : len(marshalledRaw)-1]
-	} else {
+	marshalledRaw, err := json.Marshal(raw)
+	if err != nil || len(marshalledRaw) < 2 {
 		proxywasm.LogErrorf("failed to marshal json string, raw string is: %s", raw)
 		return ""
 	}
+	// e.g. {\"field1\":\"value1\",\"field2\":\"value2\"}
+	return string(marshalledRaw[1 : len(marshalledRaw)-1])
+}
+
+// unmarshalQuotedJSONString decodes a JSON string whose outer quotes have
+// already been removed (for example, the escaped filter-state representation
+// produced by MarshalStr).
+func unmarshalQuotedJSONString(raw []byte) (string, error) {
+	buf := make([]byte, 0, len(raw)+2)
+	buf = append(buf, '"')
+	buf = append(buf, raw...)
+	buf = append(buf, '"')
+
+	var jsonStr string
+	err := json.Unmarshal(buf, &jsonStr)
+	return jsonStr, err
 }
 
 func GetPluginFingerPrint() string {
@@ -41,18 +50,49 @@ func GetPluginFingerPrint() string {
 	return string(pluginName)
 }
 
+// GetValueFromBody returns a pointer to the first existing JSON path result.
+//
+// Deprecated: Prefer GetValueFromBodyResult to avoid heap-escaping *gjson.Result.
 func GetValueFromBody(data []byte, paths []string) *gjson.Result {
+	obj := GetValueFromBodyResult(data, paths)
+	if !obj.Exists() {
+		return nil
+	}
+	return &obj
+}
+
+// GetValueFromBodyResult returns the first existing JSON path result by value.
+// The zero gjson.Result has Exists() == false.
+func GetValueFromBodyResult(data []byte, paths []string) gjson.Result {
 	for _, path := range paths {
 		obj := gjson.GetBytes(data, path)
 		if obj.Exists() {
-			return &obj
+			return obj
 		}
 	}
-	return nil
+	return gjson.Result{}
 }
 
+// UnifySSEChunk normalizes CRLF and bare CR line endings to LF.
+//
+// The returned slice may alias data when data contains no CR; callers must
+// treat the result as read-only. When normalization is required, a single new
+// slice is allocated.
 func UnifySSEChunk(data []byte) []byte {
-	data = bytes.ReplaceAll(data, []byte("\r\n"), []byte("\n"))
-	data = bytes.ReplaceAll(data, []byte("\r"), []byte("\n"))
-	return data
+	if bytes.IndexByte(data, '\r') < 0 {
+		return data
+	}
+
+	out := make([]byte, 0, len(data))
+	for i := 0; i < len(data); i++ {
+		if data[i] != '\r' {
+			out = append(out, data[i])
+			continue
+		}
+		out = append(out, '\n')
+		if i+1 < len(data) && data[i+1] == '\n' {
+			i++
+		}
+	}
+	return out
 }
