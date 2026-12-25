@@ -151,3 +151,31 @@ Higress Envoy with Redis. A complete-body fixture also checks upstream/local
 required-body delivery and Connection token lists.
 Run it with `--help` for prerequisites and arguments;
 `--baseline-sdk` additionally reproduces the failure using an unpatched checkout.
+
+## Streaming response processing
+
+`ProcessStreamingResponseBody` registers a streaming callback that returns the
+chunk to write back to the host. Plugins that only observe chunks (for example
+to collect metrics, logs, or token usage) can register
+`ProcessStreamingResponseBodyObserver` instead. The observer callback returns no
+value, and the wrapper skips `ReplaceHttpResponseBody` for every chunk, avoiding
+an unnecessary VM-to-host copy. The two options are mutually exclusive; the
+last registered option wins.
+
+## User attribute log caching
+
+`WriteUserAttributeToLogWithKey` merges the context's user attributes with any
+existing filter-state value for the key. For plugins that write the same key
+repeatedly within one request, `WithUserAttributeLogCache[Config]()` caches the
+first-loaded base value and skips unchanged rewrites. Enable it only when no
+other filter writes the same key during that request, and mutate attributes
+through `SetUserAttribute` / `SetUserAttributeMap` so cache invalidation works.
+
+## Token usage parsing
+
+`tokenusage.ParseTokenUsageEvent` and `tokenusage.ParseTokenUsage` provide
+presence-aware, side-effect-free parsing. Each result embeds `TokenUsage` and
+adds `Has*` flags, so callers can distinguish absent fields from zero or empty
+values and replace details maps only when they are present. The legacy
+`GetTokenUsage` API remains available with its original context-mutating
+behavior.

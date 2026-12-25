@@ -80,30 +80,33 @@ type ParseRawRuleConfigWithContextFunc[PluginConfig any] func(context PluginCont
 type onHttpHeadersFunc[PluginConfig any] func(context HttpContext, config PluginConfig) types.Action
 type onHttpBodyFunc[PluginConfig any] func(context HttpContext, config PluginConfig, body []byte) types.Action
 type onHttpStreamingBodyFunc[PluginConfig any] func(context HttpContext, config PluginConfig, chunk []byte, isLastChunk bool) []byte
+type onHttpStreamingBodyObserverFunc[PluginConfig any] func(context HttpContext, config PluginConfig, chunk []byte, isLastChunk bool)
 type onHttpStreamDoneFunc[PluginConfig any] func(context HttpContext, config PluginConfig)
 
 type onPluginStartOrReload func(context PluginContext) error
 
 type CommonVmCtx[PluginConfig any] struct {
 	types.DefaultVMContext
-	pluginName                  string
-	log                         log.Log
-	hasCustomConfig             bool
-	vmID                        string
-	prePluginStartOrReload      onPluginStartOrReload
-	parseConfig                 ParseRawConfigWithContextFunc[PluginConfig]
-	parseRuleConfig             ParseRawRuleConfigWithContextFunc[PluginConfig]
-	onHttpRequestHeaders        onHttpHeadersFunc[PluginConfig]
-	onHttpRequestBody           onHttpBodyFunc[PluginConfig]
-	onHttpStreamingRequestBody  onHttpStreamingBodyFunc[PluginConfig]
-	onHttpResponseHeaders       onHttpHeadersFunc[PluginConfig]
-	onHttpResponseBody          onHttpBodyFunc[PluginConfig]
-	onHttpStreamingResponseBody onHttpStreamingBodyFunc[PluginConfig]
-	onHttpStreamDone            onHttpStreamDoneFunc[PluginConfig]
-	rebuildAfterRequests        uint64 // Number of requests after which to trigger rebuild
-	requestCount                uint64 // Current request count
-	rebuildMaxMem               uint64 // Maximum memory size in bytes before triggering rebuild
-	maxRequestsPerIoCycle       uint64 // Maximum concurrent requests per IO cycle (0 means not set)
+	pluginName                    string
+	log                           log.Log
+	hasCustomConfig               bool
+	vmID                          string
+	prePluginStartOrReload        onPluginStartOrReload
+	parseConfig                   ParseRawConfigWithContextFunc[PluginConfig]
+	parseRuleConfig               ParseRawRuleConfigWithContextFunc[PluginConfig]
+	onHttpRequestHeaders          onHttpHeadersFunc[PluginConfig]
+	onHttpRequestBody             onHttpBodyFunc[PluginConfig]
+	onHttpStreamingRequestBody    onHttpStreamingBodyFunc[PluginConfig]
+	onHttpResponseHeaders         onHttpHeadersFunc[PluginConfig]
+	onHttpResponseBody            onHttpBodyFunc[PluginConfig]
+	onHttpStreamingResponseBody   onHttpStreamingBodyFunc[PluginConfig]
+	streamingResponseBodyReadOnly bool
+	onHttpStreamDone              onHttpStreamDoneFunc[PluginConfig]
+	rebuildAfterRequests          uint64 // Number of requests after which to trigger rebuild
+	requestCount                  uint64 // Current request count
+	rebuildMaxMem                 uint64 // Maximum memory size in bytes before triggering rebuild
+	maxRequestsPerIoCycle         uint64 // Maximum concurrent requests per IO cycle (0 means not set)
+	cacheLogAttributes            bool   // Cache first-read filter-state logs per HTTP context
 }
 
 type TickFuncEntry struct {
@@ -367,6 +370,7 @@ type onProcessStreamingResponseBodyOption[PluginConfig any] struct {
 }
 
 func (o *onProcessStreamingResponseBodyOption[PluginConfig]) Apply(ctx *CommonVmCtx[PluginConfig]) {
+	ctx.streamingResponseBodyReadOnly = false
 	if o.f != nil {
 		ctx.onHttpStreamingResponseBody = o.f
 	} else {
@@ -383,6 +387,27 @@ func ProcessStreamingResponseBodyBy[PluginConfig any](f oldOnHttpStreamingBodyFu
 
 func ProcessStreamingResponseBody[PluginConfig any](f onHttpStreamingBodyFunc[PluginConfig]) CtxOption[PluginConfig] {
 	return &onProcessStreamingResponseBodyOption[PluginConfig]{f: f}
+}
+
+type onProcessStreamingResponseBodyObserverOption[PluginConfig any] struct {
+	f onHttpStreamingBodyObserverFunc[PluginConfig]
+}
+
+func (o *onProcessStreamingResponseBodyObserverOption[PluginConfig]) Apply(ctx *CommonVmCtx[PluginConfig]) {
+	ctx.onHttpStreamingResponseBody = func(context HttpContext, config PluginConfig, chunk []byte, isLastChunk bool) []byte {
+		o.f(context, config, chunk, isLastChunk)
+		return nil
+	}
+	ctx.streamingResponseBodyReadOnly = true
+}
+
+// ProcessStreamingResponseBodyObserver registers a read-only streaming response
+// observer. The callback receives each response chunk and cannot modify it;
+// the wrapper does not write the chunk back to the host. It is mutually
+// exclusive with ProcessStreamingResponseBody (the last registered option
+// wins).
+func ProcessStreamingResponseBodyObserver[PluginConfig any](f onHttpStreamingBodyObserverFunc[PluginConfig]) CtxOption[PluginConfig] {
+	return &onProcessStreamingResponseBodyObserverOption[PluginConfig]{f: f}
 }
 
 type onProcessStreamDoneOption[PluginConfig any] struct {
@@ -470,6 +495,22 @@ func (o *rebuildMaxMemOption[PluginConfig]) Apply(ctx *CommonVmCtx[PluginConfig]
 // memSizeBytes: The maximum memory size in bytes (e.g., 100*1024*1024 for 100MB)
 func WithRebuildMaxMemBytes[PluginConfig any](memSizeBytes uint64) CtxOption[PluginConfig] {
 	return &rebuildMaxMemOption[PluginConfig]{rebuildMaxMem: memSizeBytes}
+}
+
+type userAttributeLogCacheOption[PluginConfig any] struct{}
+
+func (o *userAttributeLogCacheOption[PluginConfig]) Apply(ctx *CommonVmCtx[PluginConfig]) {
+	ctx.cacheLogAttributes = true
+}
+
+// WithUserAttributeLogCache makes WriteUserAttributeToLogWithKey cache the
+// filter-state value loaded on the first write per key and skip unchanged
+// rewrites. It assumes this HTTP context is the only writer of each key after
+// that first load; enable it only when no other filter shares the key within
+// the same request. Attributes must be updated through SetUserAttribute or
+// SetUserAttributeMap so changes invalidate the cache.
+func WithUserAttributeLogCache[PluginConfig any]() CtxOption[PluginConfig] {
+	return &userAttributeLogCacheOption[PluginConfig]{}
 }
 
 type maxRequestsPerIoCycleOption[PluginConfig any] struct {
@@ -770,6 +811,12 @@ func (ctx *CommonPluginCtx[PluginConfig]) NewHttpContext(contextID uint32) types
 	return httpCtx
 }
 
+type cachedLogAttributeState struct {
+	base    map[string]interface{}
+	version uint64
+	written bool
+}
+
 type CommonHttpCtx[PluginConfig any] struct {
 	types.DefaultHttpContext
 	plugin                     *CommonPluginCtx[PluginConfig]
@@ -787,6 +834,8 @@ type CommonHttpCtx[PluginConfig any] struct {
 	contextID                  uint32
 	userContext                map[string]interface{}
 	userAttribute              map[string]interface{}
+	userAttributeVersion       uint64
+	logAttributeCache          map[string]*cachedLogAttributeState
 	bufferQueue                [][]byte
 	responseCallback           iface.RouteResponseCallback
 	executionPhase             iface.HTTPExecutionPhase
@@ -822,6 +871,7 @@ func (ctx *CommonHttpCtx[PluginConfig]) GetContext(key string) interface{} {
 
 func (ctx *CommonHttpCtx[PluginConfig]) SetUserAttribute(key string, value interface{}) {
 	ctx.userAttribute[key] = value
+	ctx.userAttributeVersion++
 }
 
 func (ctx *CommonHttpCtx[PluginConfig]) GetUserAttribute(key string) interface{} {
@@ -830,6 +880,7 @@ func (ctx *CommonHttpCtx[PluginConfig]) GetUserAttribute(key string) interface{}
 
 func (ctx *CommonHttpCtx[PluginConfig]) SetUserAttributeMap(kvmap map[string]interface{}) {
 	ctx.userAttribute = kvmap
+	ctx.userAttributeVersion++
 }
 
 func (ctx *CommonHttpCtx[PluginConfig]) GetUserAttributeMap() map[string]interface{} {
@@ -840,30 +891,82 @@ func (ctx *CommonHttpCtx[PluginConfig]) WriteUserAttributeToLog() error {
 	return ctx.WriteUserAttributeToLogWithKey(CustomLogKey)
 }
 
-func (ctx *CommonHttpCtx[PluginConfig]) WriteUserAttributeToLogWithKey(key string) error {
+func (ctx *CommonHttpCtx[PluginConfig]) loadLogAttributeMap(key string) (map[string]interface{}, error) {
 	// e.g. {\"field1\":\"value1\",\"field2\":\"value2\"}
 	preMarshalledJsonLogStr, _ := proxywasm.GetProperty([]string{key})
-	newAttributeMap := map[string]interface{}{}
-	if string(preMarshalledJsonLogStr) != "" {
-		// e.g. {"field1":"value1","field2":"value2"}
-		preJsonLogStr := UnmarshalStr(fmt.Sprintf(`"%s"`, string(preMarshalledJsonLogStr)))
-		err := json.Unmarshal([]byte(preJsonLogStr), &newAttributeMap)
-		if err != nil {
-			ctx.plugin.vm.log.Warnf("Unmarshal failed, will overwrite %s, pre value is: %s", key, string(preMarshalledJsonLogStr))
-			return err
+	if len(preMarshalledJsonLogStr) == 0 {
+		return map[string]interface{}{}, nil
+	}
+
+	// e.g. {"field1":"value1","field2":"value2"}
+	preJsonLogStr, err := unmarshalQuotedJSONString(preMarshalledJsonLogStr)
+	if err != nil {
+		ctx.plugin.vm.log.Warnf("Unmarshal failed, will overwrite %s, pre value is: %s, err is: %v", key, string(preMarshalledJsonLogStr), err)
+		return nil, err
+	}
+
+	attributes := map[string]interface{}{}
+	if err := json.Unmarshal([]byte(preJsonLogStr), &attributes); err != nil {
+		ctx.plugin.vm.log.Warnf("Unmarshal failed, will overwrite %s, pre value is: %s, err is: %v", key, string(preMarshalledJsonLogStr), err)
+		return nil, err
+	}
+	if attributes == nil {
+		attributes = map[string]interface{}{}
+	}
+	return attributes, nil
+}
+
+func (ctx *CommonHttpCtx[PluginConfig]) WriteUserAttributeToLogWithKey(key string) error {
+	var state *cachedLogAttributeState
+	if ctx.plugin.vm.cacheLogAttributes {
+		if ctx.logAttributeCache == nil {
+			ctx.logAttributeCache = make(map[string]*cachedLogAttributeState)
+		}
+		state = ctx.logAttributeCache[key]
+		if state != nil && state.written && state.version == ctx.userAttributeVersion {
+			return nil
 		}
 	}
-	// update customLog
+
+	var base map[string]interface{}
+	if state != nil {
+		base = state.base
+	} else {
+		var err error
+		base, err = ctx.loadLogAttributeMap(key)
+		if err != nil {
+			return err
+		}
+		if ctx.plugin.vm.cacheLogAttributes {
+			state = &cachedLogAttributeState{base: base}
+			ctx.logAttributeCache[key] = state
+		}
+	}
+
+	// e.g. {"field1":"value1","field2":2,"field3":"value3"}
+	newAttributeMap := make(map[string]interface{}, len(base)+len(ctx.userAttribute))
+	for k, v := range base {
+		newAttributeMap[k] = v
+	}
 	for k, v := range ctx.userAttribute {
 		newAttributeMap[k] = v
 	}
-	// e.g. {"field1":"value1","field2":2,"field3":"value3"}
-	jsonStr, _ := json.Marshal(newAttributeMap)
+
+	jsonStr, err := json.Marshal(newAttributeMap)
+	if err != nil {
+		ctx.plugin.vm.log.Warnf("failed to marshal %s filter state, err is %v", key, err)
+		return err
+	}
+
 	// e.g. {\"field1\":\"value1\",\"field2\":2,\"field3\":\"value3\"}
 	marshalledJsonStr := MarshalStr(string(jsonStr))
 	if err := proxywasm.SetProperty([]string{key}, []byte(marshalledJsonStr)); err != nil {
 		ctx.plugin.vm.log.Warnf("failed to set %s in filter state, raw is %s, err is %v", key, marshalledJsonStr, err)
 		return err
+	}
+	if state != nil {
+		state.version = ctx.userAttributeVersion
+		state.written = true
 	}
 	return nil
 }
@@ -1337,10 +1440,12 @@ func (ctx *CommonHttpCtx[PluginConfig]) OnHttpResponseBody(bodySize int, endOfSt
 	if ctx.plugin.vm.onHttpStreamingResponseBody != nil && ctx.streamingResponseBody {
 		chunk, _ := proxywasm.GetHttpResponseBody(0, bodySize)
 		modifiedChunk := ctx.plugin.vm.onHttpStreamingResponseBody(ctx, *ctx.config, chunk, endOfStream)
-		err := proxywasm.ReplaceHttpResponseBody(modifiedChunk)
-		if err != nil {
-			ctx.plugin.vm.log.Warnf("replace response body chunk failed: %v", err)
-			return types.ActionContinue
+		if !ctx.plugin.vm.streamingResponseBodyReadOnly {
+			err := proxywasm.ReplaceHttpResponseBody(modifiedChunk)
+			if err != nil {
+				ctx.plugin.vm.log.Warnf("replace response body chunk failed: %v", err)
+				return types.ActionContinue
+			}
 		}
 		if ctx.pauseStreamingResponse {
 			return types.DataStopIterationNoBuffer
