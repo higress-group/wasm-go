@@ -152,15 +152,17 @@ required-body delivery and Connection token lists.
 Run it with `--help` for prerequisites and arguments;
 `--baseline-sdk` additionally reproduces the failure using an unpatched checkout.
 
-## Streaming response processing
+## Streaming body processing
 
-`ProcessStreamingResponseBody` registers a streaming callback that returns the
-chunk to write back to the host. Plugins that only observe chunks (for example
-to collect metrics, logs, or token usage) can register
-`ProcessStreamingResponseBodyObserver` instead. The observer callback returns no
-value, and the wrapper skips `ReplaceHttpResponseBody` for every chunk, avoiding
-an unnecessary VM-to-host copy. The two options are mutually exclusive; the
-last registered option wins.
+`ProcessStreamingRequestBody` and `ProcessStreamingResponseBody` register
+streaming callbacks that return the chunk to write back to the host. Plugins
+that only observe chunks (for example to collect metrics, logs, or token usage)
+can register `ProcessStreamingRequestBodyObserver` or
+`ProcessStreamingResponseBodyObserver` instead. The observer callbacks return no
+value, and the wrapper skips `ReplaceHttpRequestBody` / `ReplaceHttpResponseBody`
+for every chunk, avoiding an unnecessary VM-to-host copy per direction. The
+modifying and observer options are mutually exclusive; the last registered
+option wins.
 
 ## User attribute log caching
 

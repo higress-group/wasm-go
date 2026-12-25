@@ -97,6 +97,7 @@ type CommonVmCtx[PluginConfig any] struct {
 	onHttpRequestHeaders          onHttpHeadersFunc[PluginConfig]
 	onHttpRequestBody             onHttpBodyFunc[PluginConfig]
 	onHttpStreamingRequestBody    onHttpStreamingBodyFunc[PluginConfig]
+	streamingRequestBodyReadOnly  bool
 	onHttpResponseHeaders         onHttpHeadersFunc[PluginConfig]
 	onHttpResponseBody            onHttpBodyFunc[PluginConfig]
 	onHttpStreamingResponseBody   onHttpStreamingBodyFunc[PluginConfig]
@@ -298,6 +299,7 @@ type onProcessStreamingRequestBodyOption[PluginConfig any] struct {
 }
 
 func (o *onProcessStreamingRequestBodyOption[PluginConfig]) Apply(ctx *CommonVmCtx[PluginConfig]) {
+	ctx.streamingRequestBodyReadOnly = false
 	if o.f != nil {
 		ctx.onHttpStreamingRequestBody = o.f
 	} else {
@@ -314,6 +316,27 @@ func ProcessStreamingRequestBodyBy[PluginConfig any](f oldOnHttpStreamingBodyFun
 
 func ProcessStreamingRequestBody[PluginConfig any](f onHttpStreamingBodyFunc[PluginConfig]) CtxOption[PluginConfig] {
 	return &onProcessStreamingRequestBodyOption[PluginConfig]{f: f}
+}
+
+type onProcessStreamingRequestBodyObserverOption[PluginConfig any] struct {
+	f onHttpStreamingBodyObserverFunc[PluginConfig]
+}
+
+func (o *onProcessStreamingRequestBodyObserverOption[PluginConfig]) Apply(ctx *CommonVmCtx[PluginConfig]) {
+	ctx.onHttpStreamingRequestBody = func(context HttpContext, config PluginConfig, chunk []byte, isLastChunk bool) []byte {
+		o.f(context, config, chunk, isLastChunk)
+		return nil
+	}
+	ctx.streamingRequestBodyReadOnly = true
+}
+
+// ProcessStreamingRequestBodyObserver registers a read-only streaming request
+// body observer. The callback receives each request body chunk and cannot
+// modify it; the wrapper does not write the chunk back to the host. It is
+// mutually exclusive with ProcessStreamingRequestBody (the last registered
+// option wins).
+func ProcessStreamingRequestBodyObserver[PluginConfig any](f onHttpStreamingBodyObserverFunc[PluginConfig]) CtxOption[PluginConfig] {
+	return &onProcessStreamingRequestBodyObserverOption[PluginConfig]{f: f}
 }
 
 type onProcessResponseHeadersOption[PluginConfig any] struct {
@@ -1331,10 +1354,12 @@ func (ctx *CommonHttpCtx[PluginConfig]) OnHttpRequestBody(bodySize int, endOfStr
 		if ctx.requireRequestBody && ctx.plugin.vm.onHttpRequestBody == nil {
 			return types.ActionPause
 		}
-		err := proxywasm.ReplaceHttpRequestBody(modifiedChunk)
-		if err != nil {
-			ctx.plugin.vm.log.Warnf("replace request body chunk failed: %v", err)
-			return types.ActionContinue
+		if !ctx.plugin.vm.streamingRequestBodyReadOnly {
+			err := proxywasm.ReplaceHttpRequestBody(modifiedChunk)
+			if err != nil {
+				ctx.plugin.vm.log.Warnf("replace request body chunk failed: %v", err)
+				return types.ActionContinue
+			}
 		}
 		return types.ActionContinue
 	}
