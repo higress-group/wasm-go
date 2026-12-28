@@ -115,6 +115,8 @@ type RedisClusterClient[C Cluster] struct {
 	option         redisOption
 }
 
+const defaultRedisTimeout = 1000 // ms
+
 type redisOption struct {
 	dataBase                    int
 	bufferFlushTimeout          int  // in milliseconds, default 3ms when not set
@@ -259,6 +261,11 @@ func (c *RedisClusterClient[C]) Ready() bool {
 }
 
 func (c *RedisClusterClient[C]) Init(username, password string, timeout int64, opts ...optionFunc) error {
+	// Envoy treats 0 as "time out immediately", not as "no limit".
+	if timeout <= 0 {
+		timeout = defaultRedisTimeout
+	}
+
 	// Apply user options
 	for _, opt := range opts {
 		opt(&c.option)
