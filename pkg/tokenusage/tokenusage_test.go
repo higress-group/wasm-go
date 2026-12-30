@@ -156,6 +156,41 @@ func TestParsedTokenUsageMergePreservesAbsentFields(t *testing.T) {
 	require.Equal(t, int64(5), acc.OutputToken)
 }
 
+func TestParsedTokenUsageMergeAnthropicMessageStartThenDelta(t *testing.T) {
+	// Anthropic streams input/output in message_start and then only a cumulative
+	// output_tokens in each message_delta. Merge must replace, not accumulate.
+	acc := ParseTokenUsageEvent([]byte(`{"type":"message_start","message":{"id":"msg_1","model":"claude-sonnet-4-5","usage":{"input_tokens":5,"output_tokens":1}}}`))
+	require.Equal(t, int64(5), acc.InputToken)
+	require.Equal(t, int64(1), acc.OutputToken)
+	require.Equal(t, int64(6), acc.TotalToken)
+
+	delta := []byte(`{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":40}}`)
+	acc.Merge(ParseTokenUsageEvent(delta))
+	require.Equal(t, int64(40), acc.OutputToken)
+	require.Equal(t, int64(45), acc.TotalToken)
+
+	// A repeated identical delta must not accumulate output again.
+	acc.Merge(ParseTokenUsageEvent(delta))
+	require.Equal(t, int64(5), acc.InputToken)
+	require.Equal(t, int64(40), acc.OutputToken)
+	require.Equal(t, int64(45), acc.TotalToken)
+	require.False(t, acc.totalTokenExplicit)
+	require.Equal(t, "claude-sonnet-4-5", acc.Model)
+
+	// A usage event that omits output_tokens preserves the accumulated values.
+	acc.Merge(ParseTokenUsageEvent([]byte(`{"usage":{"prompt_tokens_details":{"cached_tokens":2}}}`)))
+	require.Equal(t, int64(40), acc.OutputToken)
+	require.Equal(t, int64(45), acc.TotalToken)
+	require.Equal(t, map[string]int64{"cached_tokens": 2}, acc.InputTokenDetails)
+
+	// An explicit output_tokens=0 zeroes the accumulated output and total.
+	acc.Merge(ParseTokenUsageEvent([]byte(`{"usage":{"output_tokens":0}}`)))
+	require.True(t, acc.HasOutputToken)
+	require.Equal(t, int64(0), acc.OutputToken)
+	require.Equal(t, int64(5), acc.TotalToken)
+	require.False(t, acc.totalTokenExplicit)
+}
+
 func TestParseTokenUsageBodyAcrossCRLFEvents(t *testing.T) {
 	body := []byte("data: {\"model\":\"m\",\"usage\":{\"prompt_tokens\":1,\"prompt_tokens_details\":{\"cached_tokens\":2}}}\r\n\r\n" +
 		"data: {\"usage\":{\"completion_tokens\":3,\"total_tokens\":4}}\r\n\r\n")
