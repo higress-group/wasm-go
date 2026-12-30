@@ -16,9 +16,9 @@ package tokenusage
 
 import (
 	"bytes"
-	"slices"
 
 	"github.com/higress-group/wasm-go/pkg/wrapper"
+	"github.com/tidwall/gjson"
 )
 
 const (
@@ -104,8 +104,86 @@ type TokenUsage struct {
 	AnthropicCacheReadInputToken     int64
 }
 
+var (
+	modelPaths = []string{
+		ModelPathOpenAIChatCompletions,
+		ModelPathOpenAIBatches,
+		ModelPathOpenAIResponses,
+		ModelPathAnthropicMessages,
+		ModelPathGeminiGenerateContent,
+	}
+	inputTokenPaths = []string{
+		UsageInputTokensPathOpenAIChatCompletions,
+		UsageInputTokensPathOpenAIImages,
+		UsageInputTokensPathOpenAIResponses,
+		UsageInputTokensPathGemini,
+		UsageInputTokensPathAnthropicMessages,
+	}
+	outputTokenPaths = []string{
+		UsageOutputTokensPathOpenAIChatCompletions,
+		UsageOutputTokensPathOpenAIImages,
+		UsageOutputTokensPathOpenAIResponses,
+		UsageOutputTokensPathGemini,
+		UsageOutputTokensPathAnthropicMessages,
+	}
+	inputDetailsPaths = []string{
+		UsageInputTokensDetailsPathOpenAIChatCompletions,
+		UsageInputTokensDetailsPathOpenAIResponses,
+		UsageInputTokensDetailsPathDoubao,
+		UsageInputTokensDetailsPathGemini,
+	}
+	outputDetailsPaths = []string{
+		UsageOutputTokensDetailsPathOpenAIChatCompletions,
+		UsageOutputTokensDetailsPathOpenAIResponses,
+		UsageOutputTokensDetailsPathDoubao,
+		UsageOutputTokensDetailsPathGemini,
+	}
+	totalTokenPaths = []string{
+		UsageTotalTokensPathOpenAIChatCompletions,
+		UsageTotalTokensPathOpenAIResponses,
+		UsageTotalTokensPathGemini,
+	}
+	chatIDPaths = []string{
+		ChatIdPathOpenAIChatCompletions,
+		ChatIdPathOpenAIResponses,
+		ChatIdPathGemini,
+		ChatIdPathAnthropicMessages,
+	}
+	geminiCachedContentPaths    = []string{UsageMetadataCachedContentTokenCountPathGemini}
+	geminiToolUsePromptPaths    = []string{UsageMetadataToolUsePromptTokenCountPathGemini}
+	anthropicCacheCreationPaths = []string{UsageCacheCreationInputTokensPathAnthropicMessages}
+	anthropicCacheReadPaths     = []string{UsageCacheReadInputTokensPathAnthropicMessages}
+	geminiThoughtsPaths         = []string{UsageMetadataThoughtsTokenCountPathGemini}
+	doubaoGeneratedImagesPaths  = []string{UsageGeneratedImagesPathDoubao}
+
+	sseEventSeparator       = []byte("\n\n")
+	usageMarker             = []byte(`"usage"`)
+	usageMetadataMarker     = []byte(`"usageMetadata"`)
+	responseCompletedMarker = []byte(`"response.completed"`)
+)
+
+// ParsedTokenUsage is a presence-aware token usage result.
+//
+// Presence flags distinguish fields that are absent from fields that are
+// present with a zero or empty value. Merge applies a later event without
+// overwriting fields that the event did not carry; a present details map
+// replaces the previously accumulated map.
+type ParsedTokenUsage struct {
+	TokenUsage
+	HasModel                            bool
+	HasInputToken                       bool
+	HasOutputToken                      bool
+	HasTotalToken                       bool
+	HasInputTokenDetails                bool
+	HasOutputTokenDetails               bool
+	HasAnthropicCacheCreationInputToken bool
+	HasAnthropicCacheReadInputToken     bool
+
+	totalTokenExplicit bool
+}
+
 func GetTokenUsage(ctx wrapper.HttpContext, body []byte) TokenUsage {
-	chunks := bytes.SplitSeq(wrapper.UnifySSEChunk(body), []byte("\n\n"))
+	chunks := bytes.SplitSeq(wrapper.UnifySSEChunk(body), sseEventSeparator)
 	u := TokenUsage{
 		InputTokenDetails:  make(map[string]int64),
 		OutputTokenDetails: make(map[string]int64),
@@ -117,7 +195,7 @@ func GetTokenUsage(ctx wrapper.HttpContext, body []byte) TokenUsage {
 		// openai/v1/responses
 		chunk = mergeLargeResponseAPIChunks(ctx, chunk)
 
-		if !bytes.Contains(chunk, []byte(`"usage"`)) && !bytes.Contains(chunk, []byte(`"usageMetadata"`)) {
+		if !hasUsageFields(chunk) {
 			continue
 		}
 
@@ -132,7 +210,7 @@ func GetTokenUsage(ctx wrapper.HttpContext, body []byte) TokenUsage {
 }
 
 func mergeLargeResponseAPIChunks(ctx wrapper.HttpContext, chunk []byte) []byte {
-	if bytes.Contains(chunk, []byte(`"response.completed"`)) && !bytes.Contains(chunk, []byte(`"usage"`)) {
+	if bytes.Contains(chunk, responseCompletedMarker) && !bytes.Contains(chunk, usageMarker) {
 		ctx.SetContext(ctxKeyDeltaBeginning, true)
 	}
 
@@ -152,16 +230,21 @@ func mergeLargeResponseAPIChunks(ctx wrapper.HttpContext, chunk []byte) []byte {
 	return chunk
 }
 
+func hasUsageFields(data []byte) bool {
+	return bytes.Contains(data, usageMarker) || bytes.Contains(data, usageMetadataMarker)
+}
+
+func initDetails(details *map[string]int64) map[string]int64 {
+	if *details == nil {
+		*details = make(map[string]int64)
+	}
+	return *details
+}
+
 func ExtractModel(ctx wrapper.HttpContext, body []byte, u *TokenUsage) {
-	if model := wrapper.GetValueFromBody(body, []string{
-		ModelPathOpenAIChatCompletions,
-		ModelPathOpenAIBatches,         // batches
-		ModelPathOpenAIResponses,       // responses
-		ModelPathAnthropicMessages,     // anthropic messages
-		ModelPathGeminiGenerateContent, // Gemini GenerateContent
-	}); model != nil {
+	if model := wrapper.GetValueFromBodyResult(body, modelPaths); model.Exists() {
 		u.Model = model.String()
-	} else if model, ok := ctx.GetUserAttribute(CtxKeyModel).(string); ok && !slices.Contains([]string{ModelEmpty, ModelUnknown}, model) { // anthropic messages
+	} else if model, ok := ctx.GetUserAttribute(CtxKeyModel).(string); ok && model != ModelEmpty && model != ModelUnknown { // anthropic messages
 		u.Model = model
 	} else if model := ctx.GetStringContext(CtxKeyRequestModel, ModelEmpty); model != ModelEmpty { // Openai Image Generate
 		u.Model = model
@@ -172,13 +255,7 @@ func ExtractModel(ctx wrapper.HttpContext, body []byte, u *TokenUsage) {
 }
 
 func ExtractInputTokens(ctx wrapper.HttpContext, body []byte, u *TokenUsage) {
-	if inputToken := wrapper.GetValueFromBody(body, []string{
-		UsageInputTokensPathOpenAIChatCompletions, // completions , chatcompleations
-		UsageInputTokensPathOpenAIImages,          // images, audio
-		UsageInputTokensPathOpenAIResponses,       // responses
-		UsageInputTokensPathGemini,                // Gemini GenerateContent
-		UsageInputTokensPathAnthropicMessages,     // Anthrophic messages
-	}); inputToken != nil {
+	if inputToken := wrapper.GetValueFromBodyResult(body, inputTokenPaths); inputToken.Exists() {
 		u.InputToken = inputToken.Int()
 	} else {
 		inputToken, ok := ctx.GetUserAttribute(CtxKeyInputToken).(int64) // anthropic messages
@@ -190,13 +267,7 @@ func ExtractInputTokens(ctx wrapper.HttpContext, body []byte, u *TokenUsage) {
 }
 
 func ExtractOutputTokens(ctx wrapper.HttpContext, body []byte, u *TokenUsage) {
-	if outputToken := wrapper.GetValueFromBody(body, []string{
-		UsageOutputTokensPathOpenAIChatCompletions, // completions , chatcompleations
-		UsageOutputTokensPathOpenAIImages,          // images, audio
-		UsageOutputTokensPathOpenAIResponses,       // responses
-		UsageOutputTokensPathGemini,                // Gemini GeneratenContent
-		UsageOutputTokensPathAnthropicMessages,     // Anthropic messages
-	}); outputToken != nil {
+	if outputToken := wrapper.GetValueFromBodyResult(body, outputTokenPaths); outputToken.Exists() {
 		u.OutputToken = outputToken.Int()
 	} else {
 		outputToken, ok := ctx.GetUserAttribute(CtxKeyOutputToken).(int64)
@@ -208,77 +279,55 @@ func ExtractOutputTokens(ctx wrapper.HttpContext, body []byte, u *TokenUsage) {
 }
 
 func ExtractInputTokenDetails(ctx wrapper.HttpContext, body []byte, u *TokenUsage) {
-	if inputTokenDetails := wrapper.GetValueFromBody(body, []string{
-		UsageInputTokensDetailsPathOpenAIChatCompletions, // chatcompletions
-		UsageInputTokensDetailsPathOpenAIResponses,       // responses
-		UsageInputTokensDetailsPathDoubao,                // Doubao
-		UsageInputTokensDetailsPathGemini,                // Gemini GenerateContent
-	}); inputTokenDetails != nil && inputTokenDetails.IsObject() {
-		for key, value := range inputTokenDetails.Map() {
-			u.InputTokenDetails[key] = value.Int()
-		}
+	details := initDetails(&u.InputTokenDetails)
+	if inputTokenDetails := wrapper.GetValueFromBodyResult(body, inputDetailsPaths); inputTokenDetails.Exists() && inputTokenDetails.IsObject() {
+		inputTokenDetails.ForEach(func(key, value gjson.Result) bool {
+			details[key.String()] = value.Int()
+			return true
+		})
 	}
 
 	// Gemini GenerateContent
-	if geminiCachedContentTokenCount := wrapper.GetValueFromBody(body, []string{
-		UsageMetadataCachedContentTokenCountPathGemini,
-	}); geminiCachedContentTokenCount != nil {
-		u.InputTokenDetails[InputTokenDetailsKeyGeminiCachedContentTokenCount] = geminiCachedContentTokenCount.Int()
+	if geminiCachedContentTokenCount := wrapper.GetValueFromBodyResult(body, geminiCachedContentPaths); geminiCachedContentTokenCount.Exists() {
+		details[InputTokenDetailsKeyGeminiCachedContentTokenCount] = geminiCachedContentTokenCount.Int()
 	}
-	if geminiToolUsePromptTokenCount := wrapper.GetValueFromBody(body, []string{
-		UsageMetadataToolUsePromptTokenCountPathGemini,
-	}); geminiToolUsePromptTokenCount != nil {
-		u.InputTokenDetails[InputTokenDetailsKeyGeminiToolUsePromptTokenCount] = geminiToolUsePromptTokenCount.Int()
+	if geminiToolUsePromptTokenCount := wrapper.GetValueFromBodyResult(body, geminiToolUsePromptPaths); geminiToolUsePromptTokenCount.Exists() {
+		details[InputTokenDetailsKeyGeminiToolUsePromptTokenCount] = geminiToolUsePromptTokenCount.Int()
 	}
 
 	// Anthropic Messages
-	if cacheCreationInputToken := wrapper.GetValueFromBody(body, []string{
-		UsageCacheCreationInputTokensPathAnthropicMessages,
-	}); cacheCreationInputToken != nil {
+	if cacheCreationInputToken := wrapper.GetValueFromBodyResult(body, anthropicCacheCreationPaths); cacheCreationInputToken.Exists() {
 		u.AnthropicCacheCreationInputToken = cacheCreationInputToken.Int()
-		u.InputTokenDetails[InputTokenDetailsKeyAnthropicMessagesUsageCacheCreationInputTokens] = cacheCreationInputToken.Int()
+		details[InputTokenDetailsKeyAnthropicMessagesUsageCacheCreationInputTokens] = cacheCreationInputToken.Int()
 	}
-	if cacheReadInputToken := wrapper.GetValueFromBody(body, []string{
-		UsageCacheReadInputTokensPathAnthropicMessages,
-	}); cacheReadInputToken != nil {
+	if cacheReadInputToken := wrapper.GetValueFromBodyResult(body, anthropicCacheReadPaths); cacheReadInputToken.Exists() {
 		u.AnthropicCacheReadInputToken = cacheReadInputToken.Int()
-		u.InputTokenDetails[InputTokenDetailsKeyAnthropicMessagesUsageCacheReadInputTokens] = cacheReadInputToken.Int()
+		details[InputTokenDetailsKeyAnthropicMessagesUsageCacheReadInputTokens] = cacheReadInputToken.Int()
 	}
 	ctx.SetUserAttribute(CtxKeyInputTokenDetails, u.InputTokenDetails)
 }
 
 func ExtractOutputTokenDetails(ctx wrapper.HttpContext, body []byte, u *TokenUsage) {
-	if outputTokensDetails := wrapper.GetValueFromBody(body, []string{
-		UsageOutputTokensDetailsPathOpenAIChatCompletions, // completions , chatcompleations
-		UsageOutputTokensDetailsPathOpenAIResponses,       // responses
-		UsageOutputTokensDetailsPathDoubao,                // doubao
-		UsageOutputTokensDetailsPathGemini,                // Gemini GenerateContent
-	}); outputTokensDetails != nil && outputTokensDetails.IsObject() {
-		for key, val := range outputTokensDetails.Map() {
-			u.OutputTokenDetails[key] = val.Int()
-		}
+	details := initDetails(&u.OutputTokenDetails)
+	if outputTokenDetails := wrapper.GetValueFromBodyResult(body, outputDetailsPaths); outputTokenDetails.Exists() && outputTokenDetails.IsObject() {
+		outputTokenDetails.ForEach(func(key, value gjson.Result) bool {
+			details[key.String()] = value.Int()
+			return true
+		})
 	}
 	// Gemini GenerateContent
-	if geminiThoughtsTokenCount := wrapper.GetValueFromBody(body, []string{
-		UsageMetadataThoughtsTokenCountPathGemini,
-	}); geminiThoughtsTokenCount != nil {
-		u.OutputTokenDetails[OutputTokenDetailsKeyGeminiThoughtsTokenCount] = geminiThoughtsTokenCount.Int()
+	if geminiThoughtsTokenCount := wrapper.GetValueFromBodyResult(body, geminiThoughtsPaths); geminiThoughtsTokenCount.Exists() {
+		details[OutputTokenDetailsKeyGeminiThoughtsTokenCount] = geminiThoughtsTokenCount.Int()
 	}
 	// Doubao Image Generate
-	if doubaoGeneratedImages := wrapper.GetValueFromBody(body, []string{
-		UsageGeneratedImagesPathDoubao,
-	}); doubaoGeneratedImages != nil {
-		u.OutputTokenDetails[OutputTokenDetailsKeyDoubaoGeneratedImages] = doubaoGeneratedImages.Int()
+	if doubaoGeneratedImages := wrapper.GetValueFromBodyResult(body, doubaoGeneratedImagesPaths); doubaoGeneratedImages.Exists() {
+		details[OutputTokenDetailsKeyDoubaoGeneratedImages] = doubaoGeneratedImages.Int()
 	}
 	ctx.SetUserAttribute(CtxKeyOutputTokenDetails, u.OutputTokenDetails)
 }
 
 func ExtractTotalTokens(ctx wrapper.HttpContext, body []byte, u *TokenUsage) {
-	if totalToken := wrapper.GetValueFromBody(body, []string{
-		UsageTotalTokensPathOpenAIChatCompletions, // completions , chatcompleations, images, audio, responses
-		UsageTotalTokensPathOpenAIResponses,       // responses
-		UsageTotalTokensPathGemini,                // Gemini GenerationContent
-	}); totalToken != nil {
+	if totalToken := wrapper.GetValueFromBodyResult(body, totalTokenPaths); totalToken.Exists() {
 		u.TotalToken = totalToken.Int()
 	} else {
 		u.TotalToken = u.InputToken + u.OutputToken + u.AnthropicCacheCreationInputToken + u.AnthropicCacheReadInputToken
@@ -287,12 +336,154 @@ func ExtractTotalTokens(ctx wrapper.HttpContext, body []byte, u *TokenUsage) {
 }
 
 func ExtractChatId(ctx wrapper.HttpContext, body []byte) {
-	if chatID := wrapper.GetValueFromBody(body, []string{
-		ChatIdPathOpenAIChatCompletions,
-		ChatIdPathOpenAIResponses,
-		ChatIdPathGemini,            // Gemini generateContent
-		ChatIdPathAnthropicMessages, // anthropic messages
-	}); chatID != nil {
+	if chatID := wrapper.GetValueFromBodyResult(body, chatIDPaths); chatID.Exists() {
 		ctx.SetUserAttribute(CtxKeyChatId, chatID.String())
 	}
+}
+
+// ParseTokenUsageEvent parses one complete JSON or SSE event without mutating
+// any HTTP context. Events that do not carry a usage field return a zero value
+// with no map allocations.
+func ParseTokenUsageEvent(event []byte) ParsedTokenUsage {
+	var parsed ParsedTokenUsage
+	if !hasUsageFields(event) {
+		return parsed
+	}
+
+	if model := wrapper.GetValueFromBodyResult(event, modelPaths); model.Exists() {
+		parsed.Model = model.String()
+		parsed.HasModel = true
+	}
+	if inputToken := wrapper.GetValueFromBodyResult(event, inputTokenPaths); inputToken.Exists() {
+		parsed.InputToken = inputToken.Int()
+		parsed.HasInputToken = true
+	}
+	if outputToken := wrapper.GetValueFromBodyResult(event, outputTokenPaths); outputToken.Exists() {
+		parsed.OutputToken = outputToken.Int()
+		parsed.HasOutputToken = true
+	}
+
+	if inputTokenDetails := wrapper.GetValueFromBodyResult(event, inputDetailsPaths); inputTokenDetails.Exists() && inputTokenDetails.IsObject() {
+		details := initDetails(&parsed.InputTokenDetails)
+		inputTokenDetails.ForEach(func(key, value gjson.Result) bool {
+			details[key.String()] = value.Int()
+			return true
+		})
+		parsed.HasInputTokenDetails = true
+	}
+	if geminiCachedContentTokenCount := wrapper.GetValueFromBodyResult(event, geminiCachedContentPaths); geminiCachedContentTokenCount.Exists() {
+		initDetails(&parsed.InputTokenDetails)[InputTokenDetailsKeyGeminiCachedContentTokenCount] = geminiCachedContentTokenCount.Int()
+		parsed.HasInputTokenDetails = true
+	}
+	if geminiToolUsePromptTokenCount := wrapper.GetValueFromBodyResult(event, geminiToolUsePromptPaths); geminiToolUsePromptTokenCount.Exists() {
+		initDetails(&parsed.InputTokenDetails)[InputTokenDetailsKeyGeminiToolUsePromptTokenCount] = geminiToolUsePromptTokenCount.Int()
+		parsed.HasInputTokenDetails = true
+	}
+	if cacheCreationInputToken := wrapper.GetValueFromBodyResult(event, anthropicCacheCreationPaths); cacheCreationInputToken.Exists() {
+		parsed.AnthropicCacheCreationInputToken = cacheCreationInputToken.Int()
+		parsed.HasAnthropicCacheCreationInputToken = true
+		initDetails(&parsed.InputTokenDetails)[InputTokenDetailsKeyAnthropicMessagesUsageCacheCreationInputTokens] = cacheCreationInputToken.Int()
+		parsed.HasInputTokenDetails = true
+	}
+	if cacheReadInputToken := wrapper.GetValueFromBodyResult(event, anthropicCacheReadPaths); cacheReadInputToken.Exists() {
+		parsed.AnthropicCacheReadInputToken = cacheReadInputToken.Int()
+		parsed.HasAnthropicCacheReadInputToken = true
+		initDetails(&parsed.InputTokenDetails)[InputTokenDetailsKeyAnthropicMessagesUsageCacheReadInputTokens] = cacheReadInputToken.Int()
+		parsed.HasInputTokenDetails = true
+	}
+
+	if outputTokenDetails := wrapper.GetValueFromBodyResult(event, outputDetailsPaths); outputTokenDetails.Exists() && outputTokenDetails.IsObject() {
+		details := initDetails(&parsed.OutputTokenDetails)
+		outputTokenDetails.ForEach(func(key, value gjson.Result) bool {
+			details[key.String()] = value.Int()
+			return true
+		})
+		parsed.HasOutputTokenDetails = true
+	}
+	if geminiThoughtsTokenCount := wrapper.GetValueFromBodyResult(event, geminiThoughtsPaths); geminiThoughtsTokenCount.Exists() {
+		initDetails(&parsed.OutputTokenDetails)[OutputTokenDetailsKeyGeminiThoughtsTokenCount] = geminiThoughtsTokenCount.Int()
+		parsed.HasOutputTokenDetails = true
+	}
+	if doubaoGeneratedImages := wrapper.GetValueFromBodyResult(event, doubaoGeneratedImagesPaths); doubaoGeneratedImages.Exists() {
+		initDetails(&parsed.OutputTokenDetails)[OutputTokenDetailsKeyDoubaoGeneratedImages] = doubaoGeneratedImages.Int()
+		parsed.HasOutputTokenDetails = true
+	}
+
+	if totalToken := wrapper.GetValueFromBodyResult(event, totalTokenPaths); totalToken.Exists() {
+		parsed.TotalToken = totalToken.Int()
+		parsed.HasTotalToken = true
+		parsed.totalTokenExplicit = true
+	} else if parsed.HasInputToken || parsed.HasOutputToken || parsed.HasAnthropicCacheCreationInputToken || parsed.HasAnthropicCacheReadInputToken {
+		parsed.TotalToken = parsed.InputToken + parsed.OutputToken + parsed.AnthropicCacheCreationInputToken + parsed.AnthropicCacheReadInputToken
+		parsed.HasTotalToken = true
+	}
+	return parsed
+}
+
+// Merge applies next on top of u. Absent fields retain their accumulated
+// values; present details maps replace the accumulated map rather than summing.
+func (u *ParsedTokenUsage) Merge(next ParsedTokenUsage) {
+	if next.HasModel && (next.Model != "" || !u.HasModel) {
+		u.Model = next.Model
+		u.HasModel = true
+	}
+	if next.HasInputToken {
+		u.InputToken = next.InputToken
+		u.HasInputToken = true
+	}
+	if next.HasOutputToken {
+		u.OutputToken = next.OutputToken
+		u.HasOutputToken = true
+	}
+	if next.HasAnthropicCacheCreationInputToken {
+		u.AnthropicCacheCreationInputToken = next.AnthropicCacheCreationInputToken
+		u.HasAnthropicCacheCreationInputToken = true
+	}
+	if next.HasAnthropicCacheReadInputToken {
+		u.AnthropicCacheReadInputToken = next.AnthropicCacheReadInputToken
+		u.HasAnthropicCacheReadInputToken = true
+	}
+	if next.HasInputTokenDetails {
+		if next.InputTokenDetails == nil {
+			u.InputTokenDetails = make(map[string]int64)
+		} else {
+			u.InputTokenDetails = next.InputTokenDetails
+		}
+		u.HasInputTokenDetails = true
+	}
+	if next.HasOutputTokenDetails {
+		if next.OutputTokenDetails == nil {
+			u.OutputTokenDetails = make(map[string]int64)
+		} else {
+			u.OutputTokenDetails = next.OutputTokenDetails
+		}
+		u.HasOutputTokenDetails = true
+	}
+
+	switch {
+	case next.HasTotalToken && next.totalTokenExplicit:
+		u.TotalToken = next.TotalToken
+		u.HasTotalToken = true
+		u.totalTokenExplicit = true
+	case next.HasInputToken || next.HasOutputToken || next.HasAnthropicCacheCreationInputToken || next.HasAnthropicCacheReadInputToken:
+		u.TotalToken = u.InputToken + u.OutputToken + u.AnthropicCacheCreationInputToken + u.AnthropicCacheReadInputToken
+		u.HasTotalToken = true
+		u.totalTokenExplicit = false
+	case next.HasTotalToken:
+		u.TotalToken = next.TotalToken
+		u.HasTotalToken = true
+		u.totalTokenExplicit = false
+	}
+}
+
+// ParseTokenUsage parses a complete JSON body or an SSE body containing one or
+// more complete events without mutating any HTTP context. Callers that receive
+// partial events should frame them first and feed the complete events to
+// ParseTokenUsageEvent.
+func ParseTokenUsage(body []byte) ParsedTokenUsage {
+	var parsed ParsedTokenUsage
+	for chunk := range bytes.SplitSeq(wrapper.UnifySSEChunk(body), sseEventSeparator) {
+		parsed.Merge(ParseTokenUsageEvent(chunk))
+	}
+	return parsed
 }
